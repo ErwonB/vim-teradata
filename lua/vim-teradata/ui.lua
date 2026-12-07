@@ -131,6 +131,7 @@ function M.display_output(file_path, query_id, opts)
     local result_id = vim.fn.fnamemodify(file_path, ':t:r')
     grid.set(bufnr, 'query_id', result_id)
     bind_rerun_map(bufnr, result_id)
+    require('vim-teradata.source_link').attach_result(bufnr, result_id)
 
     grid.set(bufnr, 'all_data', vim.deepcopy(data))
     grid.set(bufnr, 'all_header', vim.deepcopy(header))
@@ -289,11 +290,17 @@ function M.display_output(file_path, query_id, opts)
         if not vim.api.nvim_buf_is_valid(bufnr) then return end
         local win = vim.fn.bufwinid(bufnr)
         if win == -1 or not vim.api.nvim_win_is_valid(win) then return end
+        local sl = require('vim-teradata.source_link')
         local rendered_header = grid.get(bufnr, 'rendered_header')
             or grid.get(bufnr, 'displayed_header') or {}
         local displayed_data  = grid.get(bufnr, 'displayed_data') or {}
         if #rendered_header == 0 then
-            vim.wo[win].winbar = ''
+            grid.set(bufnr, 'winbar_cursor', nil)
+            if not sl.winbar_active() then
+                vim.wo[win].winbar = ''
+            else
+                pcall(vim.cmd.redrawstatus)
+            end
             return
         end
         local col_idx  = get_column_from_cursor()
@@ -305,10 +312,18 @@ function M.display_output(file_path, query_id, opts)
         local row_info = (row_idx >= 1 and row_idx <= #displayed_data)
             and string.format('Row %d/%d', row_idx, #displayed_data)
             or string.format('%d rows', #displayed_data)
-        vim.wo[win].winbar = string.format(
-            '%%#Title# %s %%#Comment# (%s)',
-            col_part, row_info
-        )
+        if sl.winbar_active() then
+            grid.set(bufnr, 'winbar_cursor', string.format(
+                '%%#Title#%s%%* %%#TeradataLinkMuted#(%s)%%*',
+                col_part, row_info
+            ))
+            pcall(vim.cmd.redrawstatus)
+        else
+            vim.wo[win].winbar = string.format(
+                '%%#Title# %s %%#Comment# (%s)',
+                col_part, row_info
+            )
+        end
     end
 
     local function jump_to_column(target_col)
@@ -888,6 +903,8 @@ function M.display_help()
         string.format('  %-13s Re-run latest query (%s in result buffer)',
             (config.options.rerun_keymaps or {}).sql or 'g.',
             (config.options.rerun_keymaps or {}).result or '.'),
+        string.format('  %-13s Go to the result of the statement under the cursor',
+            ((config.options.source_link or {}).keymaps or {}).goto_result or 'gA'),
         '  <C-x><C-o>    Omni completion',
         '  <C-x><C-u>    Interactive completion picker',
         '',
@@ -902,6 +919,10 @@ function M.display_help()
         '  <X>           Set cell to NULL',
         '  <S>           Save pending edits',
         '  <C>           Cancel edits',
+        string.format('  %-13s Jump to the SQL that produced this result (:TDSource)',
+            ((config.options.source_link or {}).keymaps or {}).goto_source or 'gd'),
+        string.format('  %-13s Show the submitted SQL in a float',
+            ((config.options.source_link or {}).keymaps or {}).preview or 'K'),
         '  gS/gs         Cycle totals footer',
         '  gD            Compute exact totals footer in Teradata',
         '  <leader>=     Quick calc on selection',

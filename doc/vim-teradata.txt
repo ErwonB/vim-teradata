@@ -46,6 +46,7 @@ CONTENTS                                               *vim-teradata-contents*
         9.10 Persistent sessions .............. |vim-teradata-guide-sessions|
         9.11 Full exports ..................... |vim-teradata-guide-export|
         9.12 Virtual answerset ................ |vim-teradata-guide-virtual|
+        9.13 Linking results to their SQL ..... |vim-teradata-guide-source-link|
     10. Filetypes ............................. |vim-teradata-filetypes|
     11. Troubleshooting ....................... |vim-teradata-troubleshooting|
     12. FAQ ................................... |vim-teradata-faq|
@@ -404,6 +405,26 @@ rerun_keymaps ~
     While a result buffer is in edit mode the mapping refuses to run and
     asks you to save or cancel first.
 
+                                              *vim-teradata-opt-source_link*
+source_link ~
+    Type: `table`
+
+    Link between result grids and their SQL (|vim-teradata-guide-source-link|).
+
+        enabled             `true`   master switch
+        winbar              `true`   window bar on result windows
+        highlight_on_focus  `true`   highlight the source while a grid is focused
+        badges              `true`   sign + badge on the source statement
+        badge_eol           `true`   `false`: sign column only
+        palette_size        `6`      number of colours cycled (1..6)
+        max_sql_width       `60`     SQL characters shown in the window bar
+        debounce_ms         `200`    badge refresh delay after edits
+        preview_max_width   `100`
+        preview_max_height  `15`
+        keymaps             `{ goto_source = "gd", preview = "K", goto_result = "gA" }`
+
+    Set a keymap to `""` to skip it.
+
                                                    *vim-teradata-opt-filter_db*
 filter_db ~
     Type: `string|nil`        Default: `nil`
@@ -742,6 +763,17 @@ cursor plus the next two.
                 Set or toggle whether in-grid edits (`<E>` / `<S>`) target
                 the source database table (`table`) or the materialized
                 volatile table (`volatile`).
+
+                                                                  *:TDSource*
+:TDSource       (result buffer) Jump to the SQL statement that produced the
+                current result grid. Falls back to `queries/<id>.sql` from
+                history when the source buffer is gone. Also mapped to `gd`
+                (|vim-teradata-guide-source-link|).
+
+                                                                  *:TDAnswer*
+:TDAnswer       (SQL buffer) Jump to the newest result grid of the statement
+                under the cursor, or reopen it from history if no window shows
+                it. Also mapped to `gA` (|vim-teradata-guide-source-link|).
 
 ------------------------------------------------------------------------------
 7.2 History & search                                *vim-teradata-cmd-history*
@@ -1541,6 +1573,47 @@ What-if editing ~
     column is editable and `<S>` sends `UPDATE <name> ...` statements inside
     the session without ever touching the source production table. Re-run `gD`
     afterward to see updated database totals on the modified copy.
+
+------------------------------------------------------------------------------
+9.13 Linking results to their SQL               *vim-teradata-guide-source-link*
+
+Every result window shows a window bar: >
+
+    ● #3  │  SELECT region, SUM(amount) FROM sales.orders…  │  12:03  │  1,234 rows
+<
+The coloured `● #n` badge is repeated on the statement that produced the
+result: in the sign column, and at the end of its first line together with
+the row count. With several grids open, match a grid to its statement by
+colour and number.
+
+When a grid is focused, its statement is highlighted in the SQL buffer
+(`TeradataLinkActive`). If the statement was edited after the run, the
+highlight uses `TeradataLinkStale`, and both the badge and the window bar
+show "edited". The link follows edits elsewhere in the buffer. Deleting
+the statement or closing the buffer breaks it ("source closed").
+
+Running the same statement again moves the badge to the newest run.
+Older grids keep their link for |:TDSource|.
+
+Grids opened from history (|:TDH|) and derived grids (|:TDColPush|, `gD`)
+show `○ history` and use the SQL saved in `queries/<id>.sql`.
+
+Keys ~
+    gd   (result buffer) Jump to the statement. Falls back to the history
+         copy when the source is gone. Also |:TDSource|.
+    K    (result buffer) Float with the exact SQL that was submitted.
+         Press again to enter it, `q` to close.
+    gA   (SQL buffer)    Jump to the newest grid of the statement under the
+         cursor; reopens it from history if no window shows it. Also
+         |:TDAnswer|.
+
+Highlight groups ~
+    TeradataLink1..6     badge colours (linked to Diagnostic*/Function/Constant)
+    TeradataLinkActive   source highlight while its grid is focused (CursorLine)
+    TeradataLinkStale    same, when the source was edited (DiffChange)
+    TeradataLinkMuted    secondary text (Comment)
+
+See |vim-teradata-opt-source_link|.
 
 ==============================================================================
 10. FILETYPES                                         *vim-teradata-filetypes*

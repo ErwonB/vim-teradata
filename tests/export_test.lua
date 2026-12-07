@@ -411,28 +411,32 @@ test("display_output supports column navigation and winbar indicator", function(
         local win = vim.api.nvim_get_current_win()
         assert(vim.api.nvim_buf_is_valid(buf))
 
+        local function eval_winbar()
+            return vim.api.nvim_eval_statusline(vim.wo[win].winbar, { winid = win, use_winbar = true }).str
+        end
+
         -- Place cursor on first data row, column 1
         vim.fn.cursor(3, 1)
         press('g0')
-        assert(vim.wo[win].winbar:find('Col 1/4: COL_A', 1, true), 'expected Col 1/4 in winbar: ' .. vim.wo[win].winbar)
+        assert(eval_winbar():find('Col 1/4: COL_A', 1, true), 'expected Col 1/4 in winbar: ' .. eval_winbar())
 
         -- Step 1 column right with <Tab> -> Col 2
         press('<Tab>')
-        assert(vim.wo[win].winbar:find('Col 2/4: COL_B', 1, true), 'expected Col 2/4 in winbar: ' .. vim.wo[win].winbar)
+        assert(eval_winbar():find('Col 2/4: COL_B', 1, true), 'expected Col 2/4 in winbar: ' .. eval_winbar())
 
         -- Step 2 columns right with 2<Tab> -> Col 4
         press('2<Tab>')
-        assert(vim.wo[win].winbar:find('Col 4/4: COL_D', 1, true), 'expected Col 4/4 in winbar: ' .. vim.wo[win].winbar)
+        assert(eval_winbar():find('Col 4/4: COL_D', 1, true), 'expected Col 4/4 in winbar: ' .. eval_winbar())
 
         -- Step 1 column left with <S-Tab> -> Col 3
         press('<S-Tab>')
-        assert(vim.wo[win].winbar:find('Col 3/4: COL_C', 1, true), 'expected Col 3/4 in winbar: ' .. vim.wo[win].winbar)
+        assert(eval_winbar():find('Col 3/4: COL_C', 1, true), 'expected Col 3/4 in winbar: ' .. eval_winbar())
 
         -- Jump to first column with g0 and last column with g$
         press('g0')
-        assert(vim.wo[win].winbar:find('Col 1/4: COL_A', 1, true))
+        assert(eval_winbar():find('Col 1/4: COL_A', 1, true))
         press('g$')
-        assert(vim.wo[win].winbar:find('Col 4/4: COL_D', 1, true))
+        assert(eval_winbar():find('Col 4/4: COL_D', 1, true))
 
         close_current_grid()
     end)

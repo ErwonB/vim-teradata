@@ -37,6 +37,7 @@
 ---@field export { enabled: boolean, keymap: string|false, confirm: boolean, operator: 'auto'|'export'|'selector', max_sessions: integer, head_lines: integer|nil, timeout_ms: integer|nil, tpt_script: string|nil }
 ---@field exports_dir_name string
 ---@field virtual { footer_default: string, footer_scope: 'displayed'|'all', yank_quick_calc: boolean, persist_columns: boolean, header_prefix: string, engine: 'auto'|'lua'|'db', edit_target: 'table'|'volatile', keymaps: { footer_next: string, footer_prev: string, footer_db: string, quick_calc: string, add_column: string } }
+---@field source_link { enabled: boolean, winbar: boolean, highlight_on_focus: boolean, badges: boolean, badge_eol: boolean, palette_size: integer, max_sql_width: integer, debounce_ms: integer, preview_max_width: integer, preview_max_height: integer, keymaps: { goto_source: string, preview: string, goto_result: string } }
 ---@field users VimTeradata.User[]
 ---@field current_user_index integer|nil
 
@@ -137,6 +138,25 @@ M.defaults = {
         },
     },
 
+    -- Link between result grids and the SQL that produced them (see source_link.lua)
+    source_link = {
+        enabled            = true,
+        winbar             = true,   -- summary bar on top of every result window
+        highlight_on_focus = true,   -- highlight the source statement while its grid is focused
+        badges             = true,   -- sign + badge on the first line of the source statement
+        badge_eol          = true,   -- false: sign column only
+        palette_size       = 6,      -- distinct colours cycled through (1..6)
+        max_sql_width      = 60,     -- characters of SQL shown in the winbar
+        debounce_ms        = 200,    -- badge refresh after edits in the SQL buffer
+        preview_max_width  = 100,
+        preview_max_height = 15,
+        keymaps = {
+            goto_source = 'gd',      -- result buffer: jump to the source statement
+            preview     = 'K',       -- result buffer: float with the submitted SQL
+            goto_result = 'gA',      -- SQL buffer: jump to the statement's latest grid
+        },
+    },
+
     -- Users list
     users = {},
     current_user_index = nil,
@@ -234,6 +254,7 @@ local function validate(o)
             vim.log.levels.WARN)
         virt.edit_target = 'table'
     end
+    vim.validate('source_link', o.source_link, 'table')
 end
 
 --- Absolute path of the TPT export script (lazy; plugin must be on 'runtimepath').

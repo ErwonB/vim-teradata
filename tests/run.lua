@@ -36,6 +36,7 @@ local files = {
     'tests/virtual_sql_test.lua',
     'tests/types_test.lua',
     'tests/types_diag_test.lua',
+    'tests/source_link_test.lua',
 }
 
 io.stdout:write("Running vim-teradata test suite...\n")

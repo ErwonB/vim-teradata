@@ -121,19 +121,38 @@ end
 
 --- SQL text for a `{ range = true }` user command.
 ---@param args table|nil user-command args (line1/line2/range)
----@return string|nil
+---@return string|nil sql
+---@return table|nil source { bufnr, srow, scol, erow, ecol } 0-based, end exclusive
 local function get_range_sql(args)
     if not (args and args.range == 2) then return nil end
+    local buf = vim.api.nvim_get_current_buf()
+    local function lines_source(l1, l2)
+        local last = vim.api.nvim_buf_get_lines(buf, l2 - 1, l2, false)[1] or ''
+        return { bufnr = buf, srow = l1 - 1, scol = 0, erow = l2 - 1, ecol = #last }
+    end
     local s, e = vim.fn.getpos("'<"), vim.fn.getpos("'>")
     if s[2] == args.line1 and e[2] == args.line2 then
         -- invoked from a visual selection: honour charwise/linewise/blockwise
         local mode = vim.fn.visualmode()
         if mode ~= '' then
-            return table.concat(vim.fn.getregion(s, e, { type = mode }), '\n')
+            local sql = table.concat(vim.fn.getregion(s, e, { type = mode }), '\n')
+            local source
+            if mode == 'v' then
+                local eline = vim.api.nvim_buf_get_lines(buf, e[2] - 1, e[2], false)[1] or ''
+                -- '> points at the first byte of the last char; the end is exclusive
+                local ch = vim.fn.strcharpart(eline:sub(e[3]), 0, 1)
+                local ecol = math.min(#eline, e[3] - 1 + #ch)
+                source = { bufnr = buf, srow = s[2] - 1, scol = s[3] - 1, erow = e[2] - 1, ecol = ecol }
+            else
+                -- linewise, or blockwise approximated by its lines
+                source = lines_source(s[2], e[2])
+            end
+            return sql, source
         end
     end
     -- explicit range (:5,10TDV): whole lines
-    return table.concat(vim.api.nvim_buf_get_lines(0, args.line1 - 1, args.line2, false), '\n')
+    return table.concat(vim.api.nvim_buf_get_lines(0, args.line1 - 1, args.line2, false), '\n'),
+        lines_source(args.line1, args.line2)
 end
 
 local function get_node_statements(count)
@@ -146,7 +165,20 @@ local function get_node_statements(count)
     local stmt_node = tsu.ancestor(current_node, "statement")
     if not stmt_node then return {} end
     local nodes = tsu.collect_next_sibling_statement_nodes(stmt_node, count)
-    return vim.tbl_map(function(n) return vim.treesitter.get_node_text(n, buf) end, nodes)
+    local texts, sources = {}, {}
+    for i, n in ipairs(nodes) do
+        texts[i] = vim.treesitter.get_node_text(n, buf)
+        local sr, sc, er, ec = n:range()
+        sources[i] = { bufnr = buf, srow = sr, scol = sc, erow = er, ecol = ec }
+    end
+    return texts, sources
+end
+
+--- One source spanning from the first to the last statement (multistatement jobs).
+local function span_sources(sources)
+    if not sources or #sources == 0 then return nil end
+    local a, z = sources[1], sources[#sources]
+    return { bufnr = a.bufnr, srow = a.srow, scol = a.scol, erow = z.erow, ecol = z.ecol }
 end
 
 -- The most recent 'output' job, as submitted to BTEQ. Written by
@@ -185,6 +217,7 @@ local function find_result_win(id)
     end
     return scan(vim.api.nvim_tabpage_list_wins(0)) or scan(vim.api.nvim_list_wins())
 end
+M.find_result_win = find_result_win
 
 local strip_leading_noise = util.strip_leading_noise
 
@@ -276,6 +309,14 @@ local function run_single_query(sql, operation, handle_result, exec_opts)
             rows_found = nil,
             retlimit_applied = not opts.skip_retlimit,
         }
+        local link_src  = exec_opts and exec_opts.source
+        local link_from = exec_opts and exec_opts.link_from
+        if link_src or link_from then
+            local ok_sl, sl = pcall(require, 'vim-teradata.source_link')
+            if ok_sl then
+                if link_src then sl.register(id, link_src) else sl.register_from(id, link_from) end
+            end
+        end
     else
         output_path = vim.fn.tempname()
     end
@@ -302,6 +343,9 @@ local function run_single_query(sql, operation, handle_result, exec_opts)
         vim.schedule(function()
             local job = util.jobs_get(id)
             if not job or job.status == 'canceled' then
+                if operation == 'output' then
+                    pcall(function() require('vim-teradata.source_link').on_finished(id, 'canceled') end)
+                end
                 util.remove_files(output_path) -- partial export
                 ui.refresh_jobs_if_open()
                 return                         -- no result handling, no error popup
@@ -312,6 +356,9 @@ local function run_single_query(sql, operation, handle_result, exec_opts)
             if operation == 'output' then
                 rows = util.extract_rows_found(res.log_content)
                 if query_ctx[id] then query_ctx[id].rows_found = rows end
+            end
+            if operation == 'output' then
+                pcall(function() require('vim-teradata.source_link').on_finished(id, status, rows) end)
             end
 
             local message
@@ -425,7 +472,7 @@ function M.export_in_session(session_buf, sql, output_path, on_done)
     return handle
 end
 
-local function run_multiple(sqls, operation, handle_result)
+local function run_multiple(sqls, operation, handle_result, sources)
     if #sqls == 0 then
         return vim.notify('No SQL statements found.', vim.log.levels.WARN)
     end
@@ -433,8 +480,9 @@ local function run_multiple(sqls, operation, handle_result)
         return vim.notify('No user selected. Use :TDU to set up users.', vim.log.levels.WARN)
     end
     local ids = {}
-    for _, sql in ipairs(sqls) do
-        local id = run_single_query(sql, operation, handle_result)
+    for i, sql in ipairs(sqls) do
+        local id = run_single_query(sql, operation, handle_result,
+            sources and sources[i] and { source = sources[i] } or nil)
         if id then ids[#ids + 1] = id end
     end
     if #ids > 1 then
@@ -460,10 +508,10 @@ end
 -- Node-based output (supports count: :3TDO)
 function M.query_output(args)
     local count = (args.count and args.count > 0) and args.count or 1
-    local sqls = get_node_statements(count)
+    local sqls, sources = get_node_statements(count)
     run_multiple(sqls, 'output', function(res, context)
         output_callback_with(res, context)
-    end)
+    end, sources)
 end
 
 --- Joins multiple SQL statements into BTEQ multistatement format.
@@ -554,7 +602,7 @@ function M.rerun_latest(opts)
 
     -- -1 forces a one-shot job (the current buffer may be a result buffer, or
     -- a SQL buffer whose session did not run the original query).
-    local exec_opts = { session_buf = -1 }
+    local exec_opts = { session_buf = -1, link_from = prev_id }
     if last_run.session_buf then
         if session.get(last_run.session_buf) then
             exec_opts.session_buf = last_run.session_buf
@@ -576,7 +624,7 @@ end
 -- Node-based multistatement output (supports count: :3TDM)
 function M.query_multistatement(args)
     local count = (args.count and args.count > 0) and args.count or 1
-    local sqls = get_node_statements(count)
+    local sqls, sources = get_node_statements(count)
     if #sqls == 0 then
         return vim.notify('No SQL statements found.', vim.log.levels.WARN)
     end
@@ -585,12 +633,12 @@ function M.query_multistatement(args)
         #sqls .. ' statement(s) sent as multistatement',
         vim.log.levels.INFO, { title = 'Teradata' }
     )
-    run_single_query(joined, 'output', output_callback)
+    run_single_query(joined, 'output', output_callback, { source = span_sources(sources) })
 end
 
 -- Visual-selection multistatement output
 function M.query_multistatement_visual(args)
-    local sql = get_range_sql(args)
+    local sql, source = get_range_sql(args)
     if not sql or sql:match('^%s*$') then
         return vim.notify('No SQL in selection.', vim.log.levels.WARN)
     end
@@ -603,17 +651,17 @@ function M.query_multistatement_visual(args)
         #sqls .. ' statement(s) sent as multistatement',
         vim.log.levels.INFO, { title = 'Teradata' }
     )
-    run_single_query(joined, 'output', output_callback)
+    run_single_query(joined, 'output', output_callback, { source = source })
 end
 
 -- Visual-selection output
 function M.query_output_visual(args)
-    local sql = get_range_sql(args)
+    local sql, source = get_range_sql(args)
     if not sql or sql:match('^%s*$') then
         return vim.notify('No SQL in selection.', vim.log.levels.WARN)
     end
     vim.notify('Selection sent as single BTEQ job', vim.log.levels.INFO, { title = 'Teradata' })
-    run_single_query(sql, 'output', output_callback)
+    run_single_query(sql, 'output', output_callback, { source = source })
 end
 
 -- Visual-selection syntax check
