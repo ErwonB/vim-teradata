@@ -705,13 +705,15 @@ function M.get_columns(table_db_tb)
     local acc = {}
     for _, item in ipairs(table_db_tb or {}) do
         if item and item.db_name and item.tb_name then
-            local db_file = dir .. "/" .. item.db_name .. ".lua"
+            local db = item.db_name:gsub("%s+", ""):upper()
+            local tb = item.tb_name:gsub("%s+", ""):upper()
+            local db_file = dir .. "/" .. db .. ".lua"
 
             if vim.fn.filereadable(db_file) == 0 then goto continue end
 
-            load_tables(key, db_file, item.db_name)
+            load_tables(key, db_file, db)
 
-            for _, col in ipairs((Schema.cache.tb[key][item.db_name] and Schema.cache.tb[key][item.db_name][item.tb_name]) or {}) do
+            for _, col in ipairs((Schema.cache.tb[key][db] and Schema.cache.tb[key][db][tb]) or {}) do
                 if col ~= "" and not seen[col] then
                     seen[col] = true
                     table.insert(acc, col)
@@ -771,19 +773,21 @@ function M.get_columns_with_info(table_db_tb)
     for _, item in ipairs(table_db_tb or {}) do
         if item and item.tb_name then
             local entry_types
-            if item.db_name then
-                local db_file = dir .. "/" .. item.db_name .. ".lua"
+            local tb = item.tb_name:gsub("%s+", ""):upper()
+            local db = item.db_name and item.db_name:gsub("%s+", ""):upper() or nil
+            if db then
+                local db_file = dir .. "/" .. db .. ".lua"
                 if vim.fn.filereadable(db_file) == 1 then
-                    load_tables(key, db_file, item.db_name)
-                    local t = Schema.cache.tb[key][item.db_name]
-                    entry_types = t and t.col_types and t.col_types[item.tb_name]
+                    load_tables(key, db_file, db)
+                    local t = Schema.cache.tb[key][db]
+                    entry_types = t and t.col_types and t.col_types[tb]
                 end
             else
-                local sess = M.get_session_table(item.tb_name)
+                local sess = M.get_session_table(tb)
                 entry_types = sess and sess.types
             end
             if type(entry_types) == "table" then
-                local source = item.db_name and (item.db_name .. "." .. item.tb_name) or item.tb_name
+                local source = db and (db .. "." .. tb) or tb
                 for _, col in ipairs(sorted_keys(entry_types)) do
                     local info = types.decode(entry_types[col])
                     if info then

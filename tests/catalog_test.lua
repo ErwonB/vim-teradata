@@ -419,3 +419,75 @@ test("legacy oversized single-chunk db file loads via fallback loader without cr
     assert(loaded.col_types and loaded.col_types.T_3000.C_25[1] == "CV")
     vim.fn.delete(tmp)
 end)
+
+test("get_columns and get_columns_with_info normalize db_name and tb_name case", function()
+    local saved = {
+        data_dir = config.options.data_dir,
+        users    = config.options.users,
+        idx      = config.options.current_user_index,
+    }
+    local tmp_data_dir = vim.fn.tempname()
+    config.options.data_dir = tmp_data_dir
+    config.options.users = { { user = 'u', tdpid = 'case_lookup_test', log_mech = 'TD2' } }
+    config.options.current_user_index = 1
+
+    local dir = util.catalog_root() .. '/' .. util.catalog_key()
+    vim.fn.mkdir(dir, 'p')
+    local per_db, dbs, per_types = util._parse_export_lines({
+        "EDW,ORDERS,ORDER_ID,I,4,,,,N,",
+        "EDW,ORDERS,AMOUNT,D,8,18,2,,Y,",
+    })
+    util._write_db_file(dir .. '/EDW.lua', per_db.EDW, false, per_types.EDW)
+    util._write_summary(dir .. '/data.lua', dbs, false)
+
+    -- Lowercase db_name and tb_name
+    local cols = util.get_columns({ { db_name = "edw", tb_name = "orders" } })
+    assert(vim.deep_equal(cols, { "AMOUNT", "ORDER_ID" }),
+        "Expected columns for lowercase db/table, got: " .. vim.inspect(cols))
+
+    -- Mixed-case with whitespace
+    local cols_mixed = util.get_columns({ { db_name = " Edw ", tb_name = " Orders " } })
+    assert(vim.deep_equal(cols_mixed, { "AMOUNT", "ORDER_ID" }),
+        "Expected columns for mixed-case db/table, got: " .. vim.inspect(cols_mixed))
+
+    -- get_columns_with_info with lowercase db_name and tb_name
+    local infos = util.get_columns_with_info({ { db_name = "edw", tb_name = "orders" } })
+    assert(#infos == 2, "Expected 2 column infos, got: " .. vim.inspect(infos))
+    assert(infos[1].name == "AMOUNT" and infos[1].source == "EDW.ORDERS")
+    assert(infos[2].name == "ORDER_ID" and infos[2].source == "EDW.ORDERS")
+
+    -- End-to-end check: Expand * code action on lowercase db.table
+    local code_actions = require('vim-teradata.code_actions')
+    local buf = vim.api.nvim_create_buf(false, true)
+    vim.api.nvim_set_current_buf(buf)
+    vim.bo[buf].filetype = "teradata"
+    vim.api.nvim_buf_set_lines(buf, 0, -1, false, { "select * from edw.orders;" })
+    vim.treesitter.start(buf, "teradata")
+    vim.treesitter.get_parser(buf, "teradata"):parse()
+    vim.api.nvim_win_set_cursor(0, { 1, 7 }) -- cursor on '*'
+
+    local orig_select = vim.ui.select
+    local expanded = false
+    vim.ui.select = function(items, _, on_choice)
+        for _, item in ipairs(items) do
+            if item.title == "Expand * with column names" then
+                expanded = true
+                on_choice(item)
+                return
+            end
+        end
+    end
+    code_actions.run()
+    vim.ui.select = orig_select
+
+    assert(expanded, "Expected 'Expand * with column names' code action to be available")
+    local result_lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+    assert(vim.deep_equal(result_lines, { "select AMOUNT", ", ORDER_ID from edw.orders;" }),
+        "Unexpected expanded lines: " .. vim.inspect(result_lines))
+
+    vim.api.nvim_buf_delete(buf, { force = true })
+    vim.fn.delete(tmp_data_dir, "rf")
+    config.options.data_dir = saved.data_dir
+    config.options.users = saved.users
+    config.options.current_user_index = saved.idx
+end)
