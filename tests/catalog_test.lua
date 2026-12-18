@@ -139,11 +139,13 @@ test("patch-02: full sync output format is preserved", function()
     local db_lines = vim.fn.readfile(cat_dir .. "/DB1.lua")
     local expected_db = {
         "-- Auto-generated. Do not edit.",
-        "return {",
-        '  ["TBL1"] = { "C1", "C2" },',
-        "is_table = {",
-        '  ["TBL1"] = true,',
-        "}}",
+        "local t = { is_table = {} }",
+        "local it = t.is_table",
+        ";(function()",
+        '  t["TBL1"] = { "C1", "C2" }',
+        '  it["TBL1"] = true',
+        "end)()",
+        "return t",
     }
     assert(vim.deep_equal(db_lines, expected_db), "Unexpected DB1.lua format: " .. vim.inspect(db_lines))
 
@@ -349,4 +351,71 @@ test("column-types §10.4: TPT script drift check and build_objects_select_stmt"
     local obj_sql = util.build_objects_select_stmt(util.parse_object_names({ "edw.t1" }))
     assert(obj_sql:find("coalesce(trim(c.ColumnType), '')", 1, true))
     assert(obj_sql:find("t.TableName in ('T1')", 1, true))
+end)
+
+test("large catalog db file exceeds 65536 constants: chunked write_db_file loads via dofile", function()
+    local tmp = vim.fn.tempname() .. ".lua"
+    local tables = {}
+    local col_types = {}
+    local sample_type = { "CV", "VARCHAR(30) CHARACTER SET LATIN", true, 30, "LATIN" }
+    for ti = 1, 3000 do
+        local tname = string.format("T_%04d", ti)
+        local cols = {}
+        local ct = {}
+        for ci = 1, 25 do
+            local cname = string.format("C_%02d", ci)
+            cols[ci] = cname
+            ct[cname] = sample_type
+        end
+        tables[tname] = cols
+        col_types[tname] = ct
+    end
+
+    assert(util._write_db_file(tmp, tables, false, col_types) == true)
+    local loaded = dofile(tmp)
+    assert(type(loaded) == "table")
+    assert(loaded.is_table.T_0001 == true and loaded.is_table.T_3000 == true)
+    assert(#loaded.T_3000 == 25 and loaded.T_3000[1] == "C_01" and loaded.T_3000[25] == "C_25")
+    assert(loaded.col_types and loaded.col_types.T_3000.C_25[1] == "CV")
+    vim.fn.delete(tmp)
+end)
+
+test("legacy oversized single-chunk db file loads via fallback loader without crashing", function()
+    local tmp = vim.fn.tempname() .. ".lua"
+    local f = assert(io.open(tmp, "w"))
+    f:write("-- Auto-generated. Do not edit.\nreturn {\n")
+    for ti = 1, 3000 do
+        f:write(string.format('  ["T_%04d"] = {', ti))
+        for ci = 1, 25 do
+            f:write(string.format(' "C_%02d"%s', ci, ci < 25 and "," or ""))
+        end
+        f:write(" },\n")
+    end
+    f:write("is_table = {\n")
+    for ti = 1, 3000 do
+        f:write(string.format('  ["T_%04d"] = true,\n', ti))
+    end
+    f:write("},\ncol_types = {\n")
+    for ti = 1, 3000 do
+        local parts = {}
+        for ci = 1, 25 do
+            parts[ci] = string.format('["C_%02d"] = { "CV", "VARCHAR(30) CHARACTER SET LATIN", true, 30, "LATIN" }', ci)
+        end
+        f:write(string.format('  ["T_%04d"] = { %s },\n', ti, table.concat(parts, ", ")))
+    end
+    f:write("}}\n")
+    f:close()
+
+    -- Confirm raw dofile actually fails with LuaJIT's 65536 constants limit
+    local raw_ok, raw_err = pcall(dofile, tmp)
+    assert(not raw_ok and tostring(raw_err):find("65536 constants", 1, true),
+        "Expected raw dofile to hit 65536 constants limit, got: " .. tostring(raw_err))
+
+    -- Fallback loader must still parse all tables, is_table, and col_types
+    local loaded = util._load_db_file(tmp)
+    assert(type(loaded) == "table", "Fallback loader returned nil")
+    assert(loaded.is_table.T_0001 == true and loaded.is_table.T_3000 == true)
+    assert(#loaded.T_3000 == 25 and loaded.T_3000[25] == "C_25")
+    assert(loaded.col_types and loaded.col_types.T_3000.C_25[1] == "CV")
+    vim.fn.delete(tmp)
 end)

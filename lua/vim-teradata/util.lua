@@ -290,61 +290,98 @@ local function parse_export_lines(lines)
     return per_db, unique_dbs, per_db_types
 end
 
---- Serialized `col_types = {...}` block, or nil when there is nothing to write.
-local function encode_col_types(tables, col_types)
-    if type(col_types) ~= "table" then return nil end
-    local lines = { "col_types = {" }
-    local any = false
-    for _, tname in ipairs(sorted_keys(tables)) do
-        local ct = col_types[tname]
-        if type(ct) == "table" and next(ct) then
-            local parts = {}
-            for _, cname in ipairs(sorted_keys(ct)) do
-                local info = types.decode(ct[cname])
-                if info then
-                    parts[#parts + 1] = string.format('["%s"] = %s', escape_lua_string(cname), types.encode(info))
-                end
-            end
-            if #parts > 0 then
-                lines[#lines + 1] = string.format('  ["%s"] = { %s },', escape_lua_string(tname), table.concat(parts, ", "))
-                any = true
-            end
-        end
-    end
-    if not any then return nil end
-    lines[#lines + 1] = "}"
-    return table.concat(lines, "\n")
-end
+-- Conservative constant budget per anonymous chunk in generated <DB>.lua files.
+-- LuaJIT rejects any single function prototype with > 65536 constants (including
+-- string literals and constant table templates). Keeping each chunk well below
+-- the limit avoids "main function has more than 65536 constants" on large DBs.
+local DB_CHUNK_CONST_LIMIT = 8000
 
 local function write_db_file(db_filename, tables, atomic, col_types)
     local target = atomic and (db_filename .. ".tmp") or db_filename
-    local is_table = {}
-    table.insert(is_table, "is_table = {")
     local f = io.open(target, "w")
     if not f then
         vim.notify("Error: Could not write file: " .. db_filename, vim.log.levels.ERROR)
         return false
     end
+
+    local chunk_open = false
+    local chunk_cost = 0
+    local function begin_chunk(cost)
+        if chunk_open and chunk_cost + cost > DB_CHUNK_CONST_LIMIT then
+            f:write("end)()\n")
+            chunk_open = false
+            chunk_cost = 0
+        end
+        if not chunk_open then
+            f:write(";(function()\n")
+            chunk_open = true
+            chunk_cost = 0
+        end
+        chunk_cost = chunk_cost + cost
+    end
+    local function end_chunk()
+        if chunk_open then
+            f:write("end)()\n")
+            chunk_open = false
+            chunk_cost = 0
+        end
+    end
+
     f:write("-- Auto-generated. Do not edit.\n")
-    f:write("return {\n")
-    for _, tname in ipairs(sorted_keys(tables)) do
-        table.insert(is_table, string.format('  ["%s"] = true,', escape_lua_string(tname)))
+    f:write("local t = { is_table = {} }\n")
+    f:write("local it = t.is_table\n")
+
+    local tnames = sorted_keys(tables)
+    for _, tname in ipairs(tnames) do
         local cols = vim.deepcopy(tables[tname])
         table.sort(cols)
-        f:write(string.format('  ["%s"] = {', escape_lua_string(tname)))
+        local esc_t = escape_lua_string(tname)
+        begin_chunk(#cols + 4)
+        f:write(string.format('  t["%s"] = {', esc_t))
         for i, c in ipairs(cols) do
             f:write(string.format(' "%s"%s', escape_lua_string(c), i < #cols and "," or ""))
         end
-        f:write(" },\n")
+        f:write(" }\n")
+        f:write(string.format('  it["%s"] = true\n', esc_t))
     end
-    table.insert(is_table, "}")
-    f:write(table.concat(is_table, "\n"))
-    local types_block = encode_col_types(tables, col_types)
-    if types_block then
-        f:write(",\n")
-        f:write(types_block)
+    end_chunk()
+
+    if type(col_types) == "table" then
+        local ct_started = false
+        for _, tname in ipairs(tnames) do
+            local ct = col_types[tname]
+            if type(ct) == "table" and next(ct) then
+                local parts = {}
+                for _, cname in ipairs(sorted_keys(ct)) do
+                    local info = types.decode(ct[cname])
+                    if info then
+                        parts[#parts + 1] = string.format('["%s"] = %s', escape_lua_string(cname), types.encode(info))
+                    end
+                end
+                if #parts > 0 then
+                    if not ct_started then
+                        f:write("local ct = {}\nt.col_types = ct\n")
+                        ct_started = true
+                    end
+                    local esc_t = escape_lua_string(tname)
+                    if #parts * 8 + 4 <= DB_CHUNK_CONST_LIMIT then
+                        begin_chunk(#parts * 8 + 4)
+                        f:write(string.format('  ct["%s"] = { %s }\n', esc_t, table.concat(parts, ", ")))
+                    else
+                        end_chunk()
+                        f:write(string.format('ct["%s"] = {}\n', esc_t))
+                        for _, part in ipairs(parts) do
+                            begin_chunk(8)
+                            f:write(string.format('  ct["%s"]%s\n', esc_t, part))
+                        end
+                    end
+                end
+            end
+        end
+        end_chunk()
     end
-    f:write("}\n")
+
+    f:write("return t\n")
     f:close()
     if atomic then
         local ok, err = vim.uv.fs_rename(target, db_filename)
@@ -513,9 +550,96 @@ function M.get_databases()
     return databases
 end
 
+--- Fallback loader for legacy single-chunk <DB>.lua files that exceed LuaJIT's
+--- 65536 constants limit. Parses each section in small Lua chunks so users do
+--- not hit errors before their next :TDSync.
+--- @param path string
+--- @return table|nil
+local function load_oversized_legacy_db_file(path)
+    local f = io.open(path, "r")
+    if not f then return nil end
+
+    local res = { is_table = {} }
+    local section = nil -- 'tables' | 'is_table' | 'col_types'
+    local batch = {}
+    local batch_entries = 0
+    local batch_bytes = 0
+
+    local function flush_batch()
+        if batch_entries == 0 then return true end
+        local chunk_src = "return {\n" .. table.concat(batch, "\n") .. "\n}"
+        batch = {}
+        batch_entries = 0
+        batch_bytes = 0
+        local fn = load(chunk_src, "@" .. path)
+        if not fn then return false end
+        local ok, tbl = pcall(fn)
+        if not ok or type(tbl) ~= "table" then return false end
+        if section == "tables" then
+            for k, v in pairs(tbl) do
+                res[k] = v
+                res.is_table[k] = true
+            end
+        elseif section == "is_table" then
+            for k, v in pairs(tbl) do
+                res.is_table[k] = v
+            end
+        elseif section == "col_types" then
+            res.col_types = res.col_types or {}
+            for k, v in pairs(tbl) do
+                res.col_types[k] = v
+            end
+        end
+        return true
+    end
+
+    for raw in f:lines() do
+        local line = raw:gsub("\r$", "")
+        if line:match("^%-%-") or line:match("^%s*$") then
+            -- comment or blank
+        elseif line:match("^return%s*{%s*$") then
+            section = "tables"
+        elseif line:match("^is_table%s*=%s*{%s*$") then
+            if not flush_batch() then f:close(); return nil end
+            section = "is_table"
+        elseif line:match("^col_types%s*=%s*{%s*$") then
+            if not flush_batch() then f:close(); return nil end
+            section = "col_types"
+        elseif line:match("^}%s*,?%s*}?%s*$") then
+            if not flush_batch() then f:close(); return nil end
+            section = nil
+        elseif section then
+            batch_entries = batch_entries + 1
+            batch[batch_entries] = line
+            batch_bytes = batch_bytes + #line
+            if batch_entries >= 20 or batch_bytes >= 32768 then
+                if not flush_batch() then f:close(); return nil end
+            end
+        end
+    end
+    f:close()
+    if not flush_batch() then return nil end
+    return res
+end
+
+local function load_db_file(path)
+    local fn, err = loadfile(path)
+    if fn then
+        local ok, res = pcall(fn)
+        if ok and type(res) == "table" then return res end
+        err = res
+    elseif type(err) == "string" and err:find("65536 constants", 1, true) then
+        local res = load_oversized_legacy_db_file(path)
+        if res then return res end
+    end
+    vim.notify(("[vim-teradata] Failed to load catalog file %s: %s. Re-run :TDSync to regenerate.")
+        :format(path, tostring(err)), vim.log.levels.WARN)
+    return nil
+end
+
 local function load_tables(key, db_file, db)
     Schema.cache.tb[key] = Schema.cache.tb[key] or {}
-    Schema.cache.tb[key][db] = M.cached_read(db_file, dofile)
+    Schema.cache.tb[key][db] = M.cached_read(db_file, load_db_file)
 end
 
 --- Return true if db_name is a the db files, false otherwise
@@ -815,8 +939,8 @@ local function merge_into_catalog(catalog_dir, fetched, requested, mode, user, f
         local current_types = {}
         local had_db_file = (vim.fn.filereadable(db_file) == 1)
         if had_db_file then
-            local ok, loaded = pcall(dofile, db_file)
-            if ok and type(loaded) == "table" then
+            local loaded = load_db_file(db_file)
+            if type(loaded) == "table" then
                 for k, v in pairs(loaded) do
                     if not RESERVED_DB_KEYS[k] and type(v) == "table" then
                         current_tables[k] = v
@@ -1674,6 +1798,7 @@ end
 
 M._parse_export_lines = parse_export_lines
 M._write_db_file = write_db_file
+M._load_db_file = load_db_file
 M._write_summary = write_summary
 M._merge_into_catalog = merge_into_catalog
 M._split_data_db_file_to_lua = split_data_db_file_to_lua
